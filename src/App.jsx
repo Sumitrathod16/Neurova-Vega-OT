@@ -37,6 +37,13 @@ function formatDate(dateString) {
   return new Date(`${dateString}T00:00:00`).toLocaleDateString();
 }
 
+function formatTime(seconds) {
+  const totalSeconds = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`;
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (character) => ({
     '&': '&amp;',
@@ -156,11 +163,25 @@ function App() {
     { role: 'assistant', text: 'I am ready. Ask me about the patient, procedure, or recorded events.' },
   ]);
   const [chatInput, setChatInput] = useState('');
+  const [vegaStatus, setVegaStatus] = useState('checking');
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [reviewEvent, setReviewEvent] = useState(null);
   const [mediaUrl, setMediaUrl] = useState('');
   const [mediaName, setMediaName] = useState('');
   const [mediaMode, setMediaMode] = useState('synthetic');
+  const [cameraLive, setCameraLive] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [videoSegments, setVideoSegments] = useState([]);
+  const [segmentDuration, setSegmentDuration] = useState(30);
+  const [activeCapturePhase, setActiveCapturePhase] = useState('Preparation');
+  const cameraStreamRef = useRef(null);
+  const videoSegmentsRef = useRef([]);
+  const activeCapturePhaseRef = useRef('Preparation');
+  const mediaRecorderRef = useRef(null);
+  const cameraVideoRef = useRef(null);
+  const segmentCountRef = useRef(0);
+  const segmentIndexRef = useRef(0);
+  const segmentStartedAtRef = useRef(null);
   const chatEndRef = useRef(null);
 
   useEffect(() => {
@@ -172,6 +193,47 @@ function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages]);
+
+  useEffect(() => () => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+    }
+    videoSegmentsRef.current.forEach((segment) => URL.revokeObjectURL(segment.url));
+  }, []);
+
+  useEffect(() => {
+    videoSegmentsRef.current = videoSegments;
+  }, [videoSegments]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('http://127.0.0.1:8765/health')
+      .then((response) => {
+        if (!response.ok) throw new Error('VEGA health check failed');
+        return response.json();
+      })
+      .then((data) => {
+        if (active) setVegaStatus(data.assistant === 'VEGA' ? 'connected' : 'offline');
+      })
+      .catch(() => {
+        if (active) setVegaStatus('offline');
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const nextPhase = workflowStep <= 1
+      ? 'Preparation'
+      : workflowStep === 2
+        ? 'Approach'
+        : workflowStep === 3
+          ? 'Bone preparation'
+          : workflowStep === 4
+            ? 'Implantation'
+            : 'Closure';
+    activeCapturePhaseRef.current = nextPhase;
+    setActiveCapturePhase(nextPhase);
+  }, [workflowStep]);
 
   const timeString = `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
   const plannedFollowUpDate = followUpDays
@@ -186,13 +248,37 @@ function App() {
     setElapsed(0);
     setSessionRunning(true);
     setSessionEnded(false);
+    activeCapturePhaseRef.current = 'Preparation';
+    setActiveCapturePhase('Preparation');
     setWorkflowStep(1);
+    startCameraCapture();
   };
 
   const endSession = () => {
     setSessionRunning(false);
     setSessionEnded(true);
     setWorkflowStep(2);
+    stopCameraCapture();
+    window.setTimeout(() => {
+      const phaseNotes = videoSegmentsRef.current.reduce((notes, segment) => {
+        const existing = notes.find((note) => note.phase === segment.phase);
+        if (existing) existing.clips += 1;
+        else notes.push({ phase: segment.phase, clips: 1 });
+        return notes;
+      }, []);
+      if (vegaStatus === 'connected') {
+        fetch('http://127.0.0.1:8765/capture-notes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            procedure: patient.procedure,
+            summary: `Recorded ${videoSegmentsRef.current.length} automatic phase clips for the synthetic operating-theatre case.`,
+            phaseNotes,
+            endedAt: new Date().toISOString(),
+          }),
+        }).catch(() => {});
+      }
+    }, 500);
   };
 
   const verifyEvent = (id) => {
@@ -449,13 +535,91 @@ function App() {
     setMediaMode('recording');
   };
 
+  const addCaptureSegment = (blob) => {
+    if (!blob.size) return;
+    segmentIndexRef.current += 1;
+    const index = segmentIndexRef.current;
+    const startSeconds = (index - 1) * segmentDuration;
+    const segment = {
+      id: `${Date.now()}-${index}`,
+      index,
+      name: `Clip ${index}`,
+      phase: activeCapturePhaseRef.current,
+      startSeconds,
+      durationSeconds: segmentDuration,
+      url: URL.createObjectURL(blob),
+      mimeType: blob.type,
+    };
+    setVideoSegments((current) => {
+      const next = [segment, ...current];
+      videoSegmentsRef.current = next;
+      return next;
+    });
+  };
+
+  const startCameraCapture = async () => {
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setCameraError('Camera capture is not supported by this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: true,
+      });
+      cameraStreamRef.current = stream;
+      setCameraLive(true);
+
+      const supportedType = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, supportedType ? { mimeType: supportedType } : undefined);
+      mediaRecorderRef.current = recorder;
+      segmentCountRef.current = 0;
+      segmentIndexRef.current = 0;
+      segmentStartedAtRef.current = Date.now();
+      setVideoSegments([]);
+      setMediaMode('capture');
+
+      recorder.ondataavailable = (recordingEvent) => addCaptureSegment(recordingEvent.data);
+      recorder.onerror = () => setCameraError('Recording stopped unexpectedly.');
+      recorder.start(segmentDuration * 1000);
+    } catch (error) {
+      setCameraError(error?.name === 'NotAllowedError'
+        ? 'Camera or microphone permission was not granted.'
+        : 'Unable to start the camera.');
+    }
+  };
+
+  const stopCameraCapture = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder?.state !== 'inactive') recorder?.stop();
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setCameraLive(false);
+  };
+
+  const updateSegmentPhase = (id, phase) => {
+    setVideoSegments((current) => current.map((segment) => (
+      segment.id === id ? { ...segment, phase } : segment
+    )));
+  };
+
   const sendMessage = (event, overrideText) => {
     event?.preventDefault();
     const text = (overrideText ?? chatInput).trim();
     if (!text) return;
     setChatMessages((current) => [...current, { role: 'user', text }]);
     setChatInput('');
-    window.setTimeout(() => {
+
+    const localFallback = () => {
       const normalized = text.toLowerCase();
       let response = 'I could not find a matching verified event. Please rephrase the question or review the surgical timeline.';
 
@@ -473,7 +637,42 @@ function App() {
         role: 'assistant',
         text: response,
       }]);
-    }, 650);
+    };
+
+    const context = {
+      patient,
+      procedureDate,
+      workflowStep,
+      sessionRunning,
+      sessionEnded,
+      elapsedSeconds: elapsed,
+      events,
+      followUpVisits,
+    };
+
+    window.setTimeout(async () => {
+      if (vegaStatus !== 'connected') {
+        localFallback();
+        return;
+      }
+
+      try {
+        const response = await fetch('http://127.0.0.1:8765/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text, context }),
+        });
+        if (!response.ok) throw new Error('VEGA request failed');
+        const data = await response.json();
+        setChatMessages((current) => [...current, {
+          role: 'assistant',
+          text: data.response || 'VEGA returned an empty response.',
+        }]);
+      } catch {
+        setVegaStatus('offline');
+        localFallback();
+      }
+    }, 150);
   };
 
   const navItems = [
@@ -665,9 +864,14 @@ function App() {
               {activeTab === 'Media' && (
                 <div className="card media-card">
                   <div className="card-header">
-                    <div><span className="eyebrow">Surgical capture</span><h2>{mediaMode === 'synthetic' ? 'Synthetic evidence demo' : 'Uploaded recording'}</h2></div>
+                    <div><span className="eyebrow">Surgical capture</span><h2>{mediaMode === 'synthetic' ? 'Synthetic evidence demo' : mediaMode === 'capture' ? 'Live video capture' : 'Uploaded recording'}</h2></div>
                     <div className="media-actions">
                       {mediaUrl && <button className="upload-button" onClick={() => setMediaMode('synthetic')}>Synthetic demo</button>}
+                      {!cameraLive ? (
+                        <button className="upload-button" onClick={startCameraCapture}><Video size={14} /> Start live capture</button>
+                      ) : (
+                        <button className="upload-button stop-capture" onClick={stopCameraCapture}><X size={14} /> Stop capture</button>
+                      )}
                       <label className="upload-button">
                         <Upload size={14} /> Upload recording
                         <input type="file" accept="video/*" onChange={handleMediaUpload} />
@@ -675,12 +879,56 @@ function App() {
                     </div>
                   </div>
                   <div className="media-body">
-                    {mediaUrl && mediaMode === 'recording' ? (
+                    {cameraError && <div className="capture-error"><AlertTriangle size={14} /> {cameraError}</div>}
+                    {mediaMode === 'capture' && cameraLive ? (
+                      <div className="camera-capture">
+                        <video
+                          ref={(node) => {
+                            cameraVideoRef.current = node;
+                            if (node && cameraStreamRef.current) node.srcObject = cameraStreamRef.current;
+                          }}
+                          autoPlay
+                          muted
+                          playsInline
+                          className="media-player camera-preview"
+                        />
+                        <div className="capture-status"><span /> Recording · {segmentDuration}-second clips</div>
+                      </div>
+                    ) : mediaUrl && mediaMode === 'recording' ? (
                       <video controls src={mediaUrl} className="media-player" />
                     ) : (
                       <SyntheticEvidenceReplay event={events.find((item) => item.status === 'pending') ?? events[0]} />
                     )}
                     {mediaName && mediaMode === 'recording' && <div className="media-file-name"><Video size={13} /> {mediaName}</div>}
+                    {videoSegments.length > 0 && (
+                      <div className="capture-segments">
+                        <div className="capture-segments-header">
+                          <strong>Captured phases</strong>
+                          <span>{videoSegments.length} clips</span>
+                        </div>
+                        {videoSegments.map((segment) => (
+                          <div className="capture-segment" key={segment.id}>
+                            <video controls src={segment.url} />
+                            <div className="capture-segment-details">
+                              <strong>{segment.name}</strong>
+                              <span>{formatTime(segment.startSeconds)} - {formatTime(segment.startSeconds + segment.durationSeconds)}</span>
+                              <label>
+                                Phase
+                                <select value={segment.phase} onChange={(event) => updateSegmentPhase(segment.id, event.target.value)}>
+                                  <option>Unassigned</option>
+                                  <option>Preparation</option>
+                                  <option>Approach</option>
+                                  <option>Bone preparation</option>
+                                  <option>Implantation</option>
+                                  <option>Closure</option>
+                                  <option>Recovery</option>
+                                </select>
+                              </label>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -696,7 +944,7 @@ function App() {
               <div className="assistant-card">
                 <div className="assistant-header">
                   <div className="ai-avatar"><Activity size={17} /></div>
-                  <div><h2>SurgiSync AI</h2><span><i /> Context active</span></div>
+                <div><h2>VEGA Assistant</h2><span><i className={vegaStatus === 'offline' ? 'offline' : ''} /> {vegaStatus === 'connected' ? 'VEGA connected' : vegaStatus === 'checking' ? 'Checking VEGA' : 'Offline · demo fallback'}</span></div>
                   <button className="icon-button small" aria-label="Collapse assistant"><PanelLeftClose size={16} /></button>
                 </div>
                 <div className="suggestions">
