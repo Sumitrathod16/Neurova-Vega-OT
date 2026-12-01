@@ -153,6 +153,7 @@ The prototype demonstrates Mode 1 with a scripted feed that simulates the other 
 
 ```text
 neurova/
+├── vega/                    # VEGA assistant source and local API bridge
 ├── frontend/
 │   ├── app/
 │   │   ├── preop/[id]/        # Pre-op context and identity gate
@@ -179,6 +180,8 @@ neurova/
 ├── CONTRACTS.md
 └── README.md
 ```
+
+The `vega/` directory contains the VEGA assistant source and the local API bridge used by the dashboard. See [vega/README.md](./vega/README.md) for VEGA-specific setup. Local environments and memory databases are intentionally excluded from version control.
 
 ---
 

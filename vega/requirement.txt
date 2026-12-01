@@ -1,0 +1,12 @@
+SpeechRecognition
+PyAudio
+faster-whisper
+ollama
+Pillow
+pygame
+pycaw
+edge-tts
+ddgs
+playwright
+pyautogui
+opencv
