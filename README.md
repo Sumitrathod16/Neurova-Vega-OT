@@ -1,8 +1,8 @@
 # Neurova — Operating Theatre Co-Pilot
 
-> **Neurova** is a silent AI co-pilot for the operating theatre. It builds a source-labelled, time-stamped record of an operation, answers questions about the patient and the plan, and drafts the operative note for clinician review.
+> **Neurova** is an AI documentation co-pilot for the operating theatre. It builds a source-labelled, time-stamped record of an operation, captures locally transcribed room audio and sampled video observations, answers VEGA-addressed questions, and drafts the operative note for clinician review.
 
-**Status:** Hackathon prototype. Uses **synthetic data only**. Not a medical device, not clinically validated, and not for use in real patient care.
+**Status:** Hackathon prototype. Not a medical device, not clinically validated, and not for use in real patient care. Live capture must only be enabled with appropriate institutional approval and participant consent.
 
 ---
 
@@ -47,7 +47,8 @@ Neurova addresses this without any wearable device or extra work for the surgeon
 
 | Feature | Description |
 |---|---|
-| Patient context | Allergies, prior surgeries, planned implants, labs and team, each with a "last synced" time |
+| Patient intake | Receptionist or nurse can enter the synthetic patient/procedure context before case start |
+| Reports | Attach synthetic blood, X-ray, MRI or other PDF/JPEG/PNG reports with typed summaries |
 | Live timeline | Events appear in real time with source chips, confidence and status badges |
 | Tourniquet timer | Derived from the start timestamp, so a page refresh never resets it |
 | Implant tracker | Planned, opened and implanted are tracked separately |
@@ -56,6 +57,7 @@ Neurova addresses this without any wearable device or extra work for the surgeon
 | Review queue | The clinician reviews only uncertain items (Accept, Edit, Reject, with keyboard shortcuts) |
 | Operative note | Built from confirmed events, with "Not documented" for gaps and a Draft status until signed |
 | Failure handling | Template-note fallback when the AI is offline; coverage-gap markers when video or audio drops |
+| Post-operation video | Stage-marked clip ranges with local-model stage suggestions that remain unconfirmed until reviewed |
 | Quiet mode | Suppresses non-critical motion and pop-ups during critical phases |
 
 ---
@@ -104,7 +106,7 @@ HIMS / anaesthesia / implant scanner / audio / video (simulated feed)
                     |
           WebSocket broadcast
                     v
-   Next.js dashboard: timeline, timer, Q&A (Neurova)
+   Vite/React dashboard: intake, reports, timeline, timer, Q&A (Neurova)
                     |
                     v
       Review queue -> Note generator -> Validator
@@ -137,48 +139,35 @@ The prototype demonstrates Mode 1 with a scripted feed that simulates the other 
 | Layer | Technology |
 |---|---|
 | Design | Figma (variables, Smart Animate) |
-| Frontend | Next.js, TypeScript, Tailwind CSS, shadcn/ui, Zustand, Framer Motion, Lucide |
-| Backend | Python 3.12, FastAPI, Uvicorn, Pydantic |
+| Frontend | Vite, React, JavaScript, CSS, Lucide |
+| Backend | Python, FastAPI, Uvicorn, Pydantic |
 | Database | SQLite via SQLAlchemy (PostgreSQL planned) |
 | Real-time | FastAPI WebSockets |
 | Rules engine | Plain Python |
-| LLM | Any API model, temperature 0 to 0.2 (Neurova) |
-| Speech (optional) | Whisper |
+| Local models | Ollama (optional for local chat and vision features) |
+| Speech (optional) | faster-whisper |
 | Vision (optional) | OpenCV |
-| Testing | pytest, Playwright |
+| Testing | Python unittest, Vite production build |
 
 ---
 
 ## Project Structure
 
 ```text
-neurova/
-├── vega/                    # VEGA assistant source and local API bridge
-├── frontend/
-│   ├── app/
-│   │   ├── preop/[id]/        # Pre-op context and identity gate
-│   │   ├── case/[id]/         # Live OT dashboard
-│   │   ├── review/[id]/       # End-of-case review queue
-│   │   ├── note/[id]/         # Operative note editor
-│   │   └── summary/[id]/      # Insights (optional)
-│   ├── components/            # StatusBadge, SourceChip, TimelineRow, ...
-│   ├── store/                 # Zustand store
-│   └── hooks/                 # useCaseSocket
-├── backend/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── api/               # cases, events, qa, notes, review, websocket
-│   │   ├── models/            # SQLAlchemy models
-│   │   ├── schemas/           # Pydantic contracts
-│   │   ├── services/          # event, qa (Neurova), note, audit
-│   │   ├── rules/             # confidence, dedup, validation, semantics
-│   │   └── ai/                # llm_client, event_extractor
-│   ├── data/
-│   │   ├── patient.json
-│   │   └── scripted_events.json
-│   └── tests/
-├── CONTRACTS.md
-└── README.md
+src/
+├── App.jsx                   # Dashboard and case API integration
+├── WorkflowStages.jsx        # Pre-op, review, note and closeout panels
+├── useCaseSocket.js          # Case event WebSocket
+└── LiveCapture.jsx           # Optional local audio/video capture
+backend/
+├── main.py                   # FastAPI app and live capture routes
+├── case_workflow.py          # Case API, persistence and simulator
+├── rules.py                  # Event validation and risk rules
+├── schemas.py                # Event and patient contracts
+├── data/                     # Synthetic patient and scripted event fixtures
+└── tests/
+CONTRACTS.md
+README.md
 ```
 
 The `vega/` directory contains the VEGA assistant source and the local API bridge used by the dashboard. See [vega/README.md](./vega/README.md) for VEGA-specific setup. Local environments and memory databases are intentionally excluded from version control.
@@ -192,7 +181,7 @@ The `vega/` directory contains the VEGA assistant source and the local API bridg
 - Node.js 20 or later
 - Python 3.12 or later
 - Git
-- An LLM API key (optional; the template note works without it)
+- Ollama and the configured local models are optional for the scripted workflow; see the environment setup below for model-backed features.
 
 ### 1. Clone
 
@@ -204,47 +193,77 @@ cd neurova
 ### 2. Backend
 
 ```bash
-cd backend
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install fastapi "uvicorn[standard]" sqlalchemy pydantic pytest python-multipart
-cp .env.example .env             # add LLM_API_KEY if using the LLM
-uvicorn app.main:app --reload --port 8000
+.venv\Scripts\activate           # Windows PowerShell
+pip install -r backend\requirements.txt
+Copy-Item backend\.env.example backend\.env
+python -m uvicorn backend.main:app --reload --port 8000
 ```
 
 ### 3. Frontend
 
 ```bash
-cd frontend
 npm install
-npm run dev                      # http://localhost:3000
+npm run dev                      # http://localhost:5173
 ```
 
 ### Environment variables
 
 ```text
-LLM_API_KEY=            # optional
-LLM_MODEL=              # optional
-LLM_TEMPERATURE=0.1
-DATABASE_URL=sqlite:///./neurova.db
-NEXT_PUBLIC_API_URL=http://localhost:8000
-NEXT_PUBLIC_WS_URL=ws://localhost:8000
+NEUROVA_LOCAL_MODEL_URL=http://127.0.0.1:11434/api/chat
+NEUROVA_VISION_MODEL=moondream
+NEUROVA_CHAT_MODEL=llama3.2:3b
+NEUROVA_ASR_MODEL_PATH=C:\models\faster-whisper-small
 ```
+
+The backend uses Ollama on loopback only: a local vision model analyzes video
+frames, and a local chat model answers VEGA questions. No hosted LLM provider is
+configured. Install the models with Ollama before starting the backend:
+
+```powershell
+ollama pull moondream
+ollama pull llama3.2:3b
+```
+
+Live capture also requires a pre-installed faster-whisper model directory. The
+app does not download speech models. Configure the directory locally before
+starting the backend; `/api/health/speech` reports whether local transcription is
+ready. Camera and microphone permission are requested only after both local
+agents pass their readiness checks.
+
+For example, after installing backend requirements, pre-download a compatible
+Whisper model to a local directory and set `NEUROVA_ASR_MODEL_PATH` to that exact
+directory. With Hugging Face CLI installed, a setup-time example is:
+
+```powershell
+hf download Systran/faster-whisper-small --local-dir C:\models\faster-whisper-small
+```
+
+The path is never resolved from a remote model name at runtime.
+
+During capture, VEGA creates timestamped audio transcripts and indexes each video
+recording chunk against the selected procedure stage. Say **“Vega, …”** to submit
+a recognized question to the local assistant. Transcripts and visual observations
+remain pending until a clinician reviews them.
+Raw short-lived WAV chunks are deleted after transcription; the saved operation
+recording retains its audio track. Speaker identity is not detected, and room
+transcripts may be incomplete or attributed to the wrong person. Optional spoken
+replies use only a browser/device voice reported as local and require explicit
+opt-in; otherwise VEGA replies in text.
 
 ---
 
 ## Running the Demo
 
-1. Reset data: `POST /cases/{id}/reset`
-2. Open the pre-op screen and click **Verify identity**, then **Start case**.
-3. Ask Neurova: "Is the patient allergic to anything?" and "Which implant size was planned?"
-4. Start the simulated feed (`POST /cases/{id}/simulate`, or the hidden shortcut `Ctrl+Shift+S`).
-5. Watch the timeline fill, the tourniquet timer run and the implant conflict appear.
-6. Open the evidence drawer on the conflicting event.
-7. Go to the review queue and accept, edit and reject one item each.
-8. Generate the operative note and note the "Not documented" tokens.
-9. Optional: trigger **AI offline** and regenerate to see the template fallback.
-10. Sign off.
+1. Reset the synthetic demo case: `POST /cases/ORB-DEMO-003/reset`
+2. In **Pre-op context**, use **Edit intake** to enter synthetic receptionist/nurse data and attach synthetic reports.
+3. Check the context and reports, record the demo identity acknowledgement, then click **Start case**.
+4. Ask Neurova about allergies, lab values or attached report summaries.
+5. Start the simulated feed, or open **Media** and start a locally stored synthetic/de-identified recording.
+6. During recording, mark the current stage. Stop capture to review the saved stage-indexed clips and pending stage suggestions.
+7. Review timeline events and video cues; confirm or reject suggestions before documenting them.
+8. Generate the operative note from confirmed facts and review the "Not documented" fields.
+9. Reset the demo to remove the synthetic intake and attached files.
 
 ---
 
@@ -254,6 +273,9 @@ NEXT_PUBLIC_WS_URL=ws://localhost:8000
 |---|---|
 | `GET /health` | Service health |
 | `GET /cases/{id}` | Patient context and plan |
+| `PUT /cases/{id}/context` | Save receptionist/nurse-entered synthetic context before case start |
+| `GET /cases/{id}/reports` | List attached synthetic reports |
+| `POST /cases/{id}/reports` | Store a local synthetic PDF/JPEG/PNG report |
 | `POST /cases/{id}/start` | Start case (requires `identity_verified=true`) |
 | `GET /cases/{id}/events` | Timeline |
 | `POST /cases/{id}/events` | Ingest an event through the rules engine |
@@ -263,6 +285,8 @@ NEXT_PUBLIC_WS_URL=ws://localhost:8000
 | `POST /cases/{id}/simulate` | Replay the scripted event feed |
 | `POST /cases/{id}/fail/{type}` | Inject a failure for demo purposes |
 | `POST /cases/{id}/reset` | Reset to a clean state |
+| `GET /api/live-sessions/{id}/segments` | Build post-operation stage-indexed video clip ranges |
+| `POST /api/live-sessions/{id}/events/{event}/stage-review` | Confirm or reject a suggested video stage |
 | `WS /ws/{case_id}` | Live event stream |
 
 ---
@@ -311,29 +335,31 @@ NEXT_PUBLIC_WS_URL=ws://localhost:8000
 - Video or audio lost (coverage-gap marker, no invented events)
 - HIMS data stale (last-synced time shown)
 - LLM unavailable or output fails validation (deterministic template note)
-- Browser refresh or reconnect (timer and timeline preserved, events queued locally)
+- Browser refresh or reconnect (timer and timeline restored from the API; WebSocket reconnects automatically)
 - Missing data (shown as "Not documented")
 
 ---
 
 ## Testing
 
-```bash
+```powershell
 # Backend
-cd backend && pytest
+python -m unittest discover -s backend\tests -v
 
-# End-to-end
-cd frontend && npx playwright test
+# Frontend production build
+npm run build
 ```
 
-Key tests: each rule, duplicate and conflict handling, reject-then-redetect, Neurova out-of-scope questions, note validator catching an injected fake fact, and the full demo flow.
+Focused tests cover event contracts, confidence and high-risk rules, duplicate merging, reject-then-redetect, versioned edits, simulation conflicts, note fact validation, and local media-pipeline persistence/readiness.
 
 ---
 
 ## Prototype Limitations
 
-- All data is synthetic; there is no real HIMS integration.
-- Video and audio observations are simulated by a scripted feed unless the optional webcam and Whisper path is enabled.
+- There is no real HIMS integration. The live camera/microphone path is a local prototype and is not approved for clinical use.
+- Intake and report uploads are synthetic-demo only; the prototype has no authentication, role enforcement, hospital-approved storage, or retention controls. Do not enter real patient information or upload real reports/video.
+- Stage suggestions are unverified documentation cues. Clinician confirmation is required, and the assistant does not provide surgical instructions or treatment recommendations.
+- Speech transcripts and sampled visual observations are unverified and can be incomplete or incorrect; clinician review is mandatory.
 - A ceiling camera and microphone cannot capture every surgical detail; Neurova combines multiple sources and always requires clinician review.
 - No clinical validation, regulatory clearance or security certification.
 - Not for use in real patient care.

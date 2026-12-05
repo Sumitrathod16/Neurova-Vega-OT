@@ -1,25 +1,124 @@
 import React, { useEffect, useRef, useState } from 'react';
 import SyntheticEvidenceReplay from './SyntheticEvidenceReplay';
+import LiveCapture from './LiveCapture';
+import LiveVideoDemo from './LiveVideoDemo';
 import { CaseCloseout, CaseSummary, FollowUpTracker, OperativeNote, PreOpContext, ReviewQueue } from './WorkflowStages';
+import { useCaseSocket } from './useCaseSocket';
 import {
   Activity, AlertTriangle, ArrowLeft, Bell, CalendarDays, Check,
   ChevronDown, ChevronRight, CircleHelp, ClipboardList, Clock3,
   Eye, FileText, LayoutDashboard, Menu, MessageSquareText, Mic, MoreHorizontal,
   PackageCheck, PanelLeftClose, Play, Search, Settings, Stethoscope,
-  Upload, Users, Video, X,
+  Users, X,
 } from 'lucide-react';
 
-const patient = {
-  name: 'Demo Patient',
-  id: 'UHID MH-24-018642',
-  age: 58,
-  sex: 'Male',
-  blood: '—',
-  procedure: 'RIGHT Total Knee Replacement',
-  surgeon: 'Dr. Arjun Mehta',
-  anesthetist: 'Dr. N. Iyer',
+const initialCaseContext = {
+  case_id: 'ORB-DEMO-003',
+  synthetic_only: true,
+  patient: { name: 'Demo Patient', id: 'UHID MH-24-018642', age: 58, sex: 'Male' },
+  procedure: { name: 'Total Knee Replacement', side: 'right', date: '2025-02-12', location: 'OT-3' },
+  allergies: [{ substance: 'latex', reaction: 'contact urticaria', status: 'active', source: 'hims' }],
+  prior_surgeries: [{ procedure: 'left knee arthroplasty', date: '2023-08-18', source: 'hims' }],
+  planned_implants: [
+    { component: 'femoral component', size: 4, side: 'right' },
+    { component: 'tibial baseplate', size: 3 },
+  ],
+  labs: [{ name: 'haemoglobin', value: 12.8, unit: 'g/dL' }],
+  team: { surgeon: 'Dr. Arjun Mehta', anaesthetist: 'Dr. N. Iyer', circulating_nurse: 'Sr. Nurse R. Shah' },
+  last_synced: {
+    patient: '2025-02-12T08:58:14Z',
+    allergies: '2025-02-12T08:58:14Z',
+    prior_surgeries: '2025-02-12T08:58:14Z',
+    planned_implants: '2025-02-12T08:58:14Z',
+    labs: '2025-02-12T09:01:22Z',
+    team: '2025-02-12T08:58:14Z',
+  },
 };
-const procedureDate = '2025-02-12';
+const liveApiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+const caseId = 'ORB-DEMO-003';
+const patientContextFields = [
+  'case_id', 'synthetic_only', 'patient', 'procedure', 'allergies',
+  'prior_surgeries', 'planned_implants', 'labs', 'team', 'last_synced',
+];
+
+async function requestCaseApi(path, options = {}) {
+  const response = await fetch(`${liveApiBaseUrl}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    },
+  });
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    result = {};
+  }
+  if (!response.ok) {
+    const detail = result.detail;
+    const message = typeof detail === 'string'
+      ? detail
+      : detail?.message || `Request failed (${response.status}).`;
+    throw new Error(message);
+  }
+  return result;
+}
+
+function mapCaseEvent(event) {
+  const category = event.type.includes('implant')
+    ? 'implant'
+    : event.type.includes('blood') || event.type.includes('milestone')
+      ? 'milestone'
+      : 'procedure';
+  const status = {
+    ai_observed: 'observed',
+    review_required: 'pending',
+    confirmed: 'verified',
+    rejected: 'rejected',
+    suppressed: 'suppressed',
+  }[event.status] || 'pending';
+  const timestamp = new Date(event.timestamp);
+  return {
+    id: event.id,
+    caseId: event.case_id,
+    caseEvent: true,
+    apiType: event.type,
+    timestamp: event.timestamp,
+    time: Number.isNaN(timestamp.getTime())
+      ? event.timestamp
+      : timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }),
+    title: event.type.split('_').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' '),
+    detail: event.description,
+    type: category,
+    status,
+    source: (event.sources || [event.source]).join(' + '),
+    confidence: Math.round(event.confidence * 100),
+    needsReview: event.status === 'review_required',
+    evidenceRef: event.evidence_ref,
+    payload: event.payload,
+    previousVersionId: event.previous_version_id,
+  };
+}
+
+function extractPatientContext(caseData) {
+  return Object.fromEntries(
+    patientContextFields.map((field) => [field, caseData[field]]),
+  );
+}
+
+function dashboardPatient(context) {
+  return {
+    ...context.patient,
+    procedure: `${context.procedure.side ? `${context.procedure.side.toUpperCase()} ` : ''}${context.procedure.name}`,
+    procedureDate: context.procedure.date,
+    location: context.procedure.location,
+    caseId: context.case_id,
+    surgeon: context.team.surgeon,
+    anesthetist: context.team.anaesthetist,
+    nurse: context.team.circulating_nurse,
+  };
+}
 
 function dateAfterDays(dateString, days) {
   const date = new Date(`${dateString}T00:00:00`);
@@ -32,16 +131,25 @@ function localDateString(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function formatVideoOffset(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = total % 60;
+  return [hours, minutes, remainder].map((value) => String(value).padStart(2, '0')).join(':');
+}
+
 function formatDate(dateString) {
   if (!dateString) return 'Not scheduled';
   return new Date(`${dateString}T00:00:00`).toLocaleDateString();
 }
 
-function formatTime(seconds) {
-  const totalSeconds = Math.max(0, Number(seconds) || 0);
-  const minutes = Math.floor(totalSeconds / 60);
-  const remainingSeconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`;
+function formatReportType(type) {
+  return ({ blood: 'Blood report', xray: 'X-ray', mri: 'MRI', other: 'Other report' })[type] || 'Report';
+}
+
+function getInitials(name) {
+  return String(name || '').trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || 'P';
 }
 
 function escapeHtml(value) {
@@ -79,45 +187,41 @@ function downloadLocalFile(blob, filename) {
   }, 1000);
 }
 
-const initialEvents = [
-  { id: 1, time: '09:43:12', title: 'Tourniquet inflated', detail: 'Right thigh · 300 mmHg', type: 'procedure', status: 'verified', source: 'Monitor + audio', confidence: 100 },
-  { id: 2, time: '09:48:03', title: 'Incision', detail: 'Midline incision, right knee', type: 'procedure', status: 'verified', source: 'Video + audio', confidence: 98 },
-  { id: 3, time: '10:14:52', title: 'Bone cuts completed', detail: 'Distal femoral and proximal tibial cuts observed', type: 'milestone', status: 'verified', source: 'Video', confidence: 89 },
-  { id: 4, time: '10:27:19', title: 'Tibial baseplate opened', detail: 'Size 3 · Lot TB3-48291 · sterile field transfer observed', type: 'implant', status: 'verified', source: 'Barcode + nurse', confidence: 100 },
-  { id: 5, time: '10:22:08', title: 'Femoral trial size 4 assessed', detail: 'Verbal confirmation obscured by instrument noise', type: 'implant', status: 'pending', source: 'Video + audio', confidence: 72, needsReview: true },
-  { id: 6, time: '10:31:46', title: 'Femoral component size 4 implanted', detail: 'Implantation inferred from video sequence', type: 'implant', status: 'pending', source: 'Video + audio', confidence: 94, needsReview: true },
-  { id: 7, time: '11:04:17', title: 'Final range of motion 0–115°', detail: 'Angle estimate requires clinician confirmation', type: 'milestone', status: 'pending', source: 'Video + audio', confidence: 81, needsReview: true },
-];
-
 const procedureSteps = [
-  { name: 'Preparation', state: 'done', time: '09:43' },
-  { name: 'Approach', state: 'done', time: '09:48' },
-  { name: 'Bone preparation', state: 'done', time: '10:14' },
-  { name: 'Implantation', state: 'active', time: '10:31' },
-  { name: 'Closure', state: 'next', time: '—' },
+  { name: 'Preparation', eventTypes: ['anaesthesia_started', 'tourniquet_inflated'] },
+  { name: 'Approach', eventTypes: ['incision'] },
+  { name: 'Bone preparation', eventTypes: ['bone_preparation_complete'] },
+  { name: 'Implantation', eventTypes: ['implant_scanned', 'implant_implanted'] },
+  { name: 'Closure', eventTypes: ['closure_documented'] },
 ];
 
-function buildDraftNote(events) {
+function buildDraftNote(events, patient) {
   const verifiedEvents = events.filter((event) => event.status === 'verified')
     .sort((a, b) => a.time.localeCompare(b.time));
   const eventLines = verifiedEvents.length
-    ? verifiedEvents.map((event) => `${event.time} — ${event.title}: ${event.detail}`).join('\n')
-    : 'No events have been verified yet.';
-  const pendingCount = events.filter((event) => event.status === 'pending').length;
+    ? verifiedEvents.map((event) => `${event.time} — ${event.stage ? `[${event.stage}] ` : ''}${event.title}: ${event.detail}`).join('\n')
+    : 'Not documented in the available confirmed events.';
+  const bloodLossEvent = verifiedEvents.find((event) => event.type === 'milestone' && event.title.toLowerCase().includes('blood loss'));
+  const implantEvents = verifiedEvents.filter((event) => event.type === 'implant');
   return (
     `DRAFT OPERATIVE NOTE — REQUIRES CLINICIAN REVIEW\n\n` +
-    `Patient: ${patient.name} · 58 M · ${patient.id}\n` +
+    `Patient: ${patient.name} · ${patient.id}\n` +
     `Procedure: ${patient.procedure}\n` +
-    `Lead surgeon: ${patient.surgeon}\n` +
-    `Estimated blood loss: 180 mL\n\n` +
-    `Verified timeline events:\n${eventLines}\n\n` +
-    `Events still awaiting review: ${pendingCount}\n\n` +
+    `Pre-operative diagnosis: Not documented in the available patient context.\n\n` +
+    `Confirmed timeline events:\n${eventLines}\n\n` +
+    `Implants: ${implantEvents.length ? implantEvents.map((event) => event.detail).join('; ') : 'Not documented.'}\n` +
+    `Estimated blood loss: ${bloodLossEvent?.detail || 'Not documented.'}\n` +
+    `Specimen disposition: Not documented.\n\n` +
     `This prototype draft uses synthetic demonstration data. Verify all details and complete the clinical record through the approved hospital workflow.`
   );
 }
 
 function App() {
-  const [events, setEvents] = useState(initialEvents);
+  const [events, setEvents] = useState([]);
+  const [caseContext, setCaseContext] = useState(initialCaseContext);
+  const [intakeInfo, setIntakeInfo] = useState(null);
+  const [caseReports, setCaseReports] = useState([]);
+  const [reportsLoading, setReportsLoading] = useState(false);
   const [workflowStep, setWorkflowStep] = useState(0);
   const [identityVerified, setIdentityVerified] = useState(false);
   const [activeTab, setActiveTab] = useState('Timeline');
@@ -126,12 +230,19 @@ function App() {
   const [sessionRunning, setSessionRunning] = useState(false);
   const [sessionEnded, setSessionEnded] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [caseStatus, setCaseStatus] = useState('loading');
+  const [caseStartedAt, setCaseStartedAt] = useState('');
+  const [caseEndedAt, setCaseEndedAt] = useState('');
+  const [simulationActive, setSimulationActive] = useState(false);
+  const [apiError, setApiError] = useState('');
+  const [failureAlert, setFailureAlert] = useState('');
   const [draftText, setDraftText] = useState('');
   const [draftSaved, setDraftSaved] = useState(false);
+  const [noteId, setNoteId] = useState('');
   const [noteReviewed, setNoteReviewed] = useState(false);
   const [reviewEditing, setReviewEditing] = useState(false);
   const [reviewDetail, setReviewDetail] = useState('');
-  const [signerName, setSignerName] = useState(patient.surgeon);
+  const [signerName, setSignerName] = useState(initialCaseContext.team.surgeon);
   const [signatureConfirmed, setSignatureConfirmed] = useState(false);
   const [receiverName, setReceiverName] = useState('');
   const [handoverConfirmed, setHandoverConfirmed] = useState(false);
@@ -145,95 +256,213 @@ function App() {
   const [addendumText, setAddendumText] = useState('');
   const [addenda, setAddenda] = useState([]);
   const [activeWorkspace, setActiveWorkspace] = useState('case');
-  const [selectedFollowUpId, setSelectedFollowUpId] = useState('followup-demo-001');
-  const [followUpVisits, setFollowUpVisits] = useState([{
-    id: 'followup-demo-001',
-    visitDate: '2025-02-26',
-    visitType: 'Two-week post-operative review',
-    status: 'attended',
-    condition: 'Synthetic example only: patient-reported pain 3/10; walking with a frame; incision documented as clean and dry.',
-    painScore: '3/10 (patient-reported)',
-    mobility: 'Walking with a frame (synthetic example)',
-    incision: 'Clean and dry (synthetic example)',
-    nextVisitDate: '2025-03-26',
-    clinician: patient.surgeon,
-    syntheticDemoData: true,
-  }]);
+  const [selectedFollowUpId, setSelectedFollowUpId] = useState('');
+  const [followUpVisits, setFollowUpVisits] = useState([]);
   const [chatMessages, setChatMessages] = useState([
-    { role: 'assistant', text: 'I am ready. Ask me about the patient, procedure, or recorded events.' },
+    { role: 'assistant', text: 'VEGA is ready. Ask about the patient, procedure, or recorded events, or say “Vega, …” during live capture.' },
   ]);
   const [chatInput, setChatInput] = useState('');
-  const [vegaStatus, setVegaStatus] = useState('checking');
+  const [voiceRepliesEnabled, setVoiceRepliesEnabled] = useState(false);
+  const [localVoiceAvailable, setLocalVoiceAvailable] = useState(false);
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [reviewEvent, setReviewEvent] = useState(null);
-  const [mediaUrl, setMediaUrl] = useState('');
-  const [mediaName, setMediaName] = useState('');
-  const [mediaMode, setMediaMode] = useState('synthetic');
-  const [cameraLive, setCameraLive] = useState(false);
-  const [cameraError, setCameraError] = useState('');
-  const [videoSegments, setVideoSegments] = useState([]);
-  const [segmentDuration, setSegmentDuration] = useState(30);
-  const [activeCapturePhase, setActiveCapturePhase] = useState('Preparation');
-  const cameraStreamRef = useRef(null);
-  const videoSegmentsRef = useRef([]);
-  const activeCapturePhaseRef = useRef('Preparation');
-  const mediaRecorderRef = useRef(null);
-  const cameraVideoRef = useRef(null);
-  const segmentCountRef = useRef(0);
-  const segmentIndexRef = useRef(0);
-  const segmentStartedAtRef = useRef(null);
+  const [liveSessionId, setLiveSessionId] = useState(() => window.localStorage.getItem('neurova:last-live-session') || '');
+  const [liveCaptureActive, setLiveCaptureActive] = useState(false);
+  const [liveReviewError, setLiveReviewError] = useState('');
   const chatEndRef = useRef(null);
+  const patient = dashboardPatient(caseContext);
+  const procedureDate = caseContext.procedure.date;
+
+  const handleCaseSocketMessage = (message) => {
+    if (message.event === 'snapshot') {
+      setEvents((current) => {
+        const liveEvidence = current.filter((event) => !event.caseEvent);
+        return [...message.data.map(mapCaseEvent), ...liveEvidence];
+      });
+    } else if (message.event === 'timeline_event') {
+      const incoming = mapCaseEvent(message.data);
+      setEvents((current) => [
+        ...current.filter((event) => event.id !== incoming.id),
+        incoming,
+      ]);
+    } else if (message.event === 'simulation_complete') {
+      setSimulationActive(false);
+    } else if (message.event === 'simulation_failed') {
+      setSimulationActive(false);
+      setApiError(message.message || 'The scripted event feed stopped unexpectedly.');
+    } else if (message.event === 'failure') {
+      setFailureAlert(message.data.message);
+    } else if (message.event === 'case_reset') {
+      setEvents([]);
+      setCaseContext(initialCaseContext);
+      setIntakeInfo(null);
+      setCaseReports([]);
+      setWorkflowStep(0);
+      setIdentityVerified(false);
+      setCaseStatus('preop');
+      setSessionRunning(false);
+      setSessionEnded(false);
+      setCaseStartedAt('');
+      setCaseEndedAt('');
+      setElapsed(0);
+      setSimulationActive(false);
+      setFailureAlert('');
+      setDraftText('');
+      setNoteId('');
+      setNoteReviewed(false);
+    }
+  };
+  const connectionStatus = useCaseSocket(
+    liveApiBaseUrl,
+    caseId,
+    caseStatus === 'in_progress' || caseStatus === 'review',
+    handleCaseSocketMessage,
+  );
 
   useEffect(() => {
-    if (!sessionRunning) return undefined;
-    const timer = setInterval(() => setElapsed((value) => value + 1), 1000);
+    if (!caseStartedAt) return undefined;
+    const updateElapsed = () => {
+      const start = new Date(caseStartedAt).getTime();
+      const end = sessionEnded && caseEndedAt ? new Date(caseEndedAt).getTime() : Date.now();
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        setElapsed(Math.max(0, Math.floor((end - start) / 1000)));
+      }
+    };
+    updateElapsed();
+    const timer = setInterval(updateElapsed, 1000);
     return () => clearInterval(timer);
-  }, [sessionRunning]);
+  }, [caseStartedAt, caseEndedAt, sessionEnded]);
+
+  useEffect(() => {
+    let disposed = false;
+    setReportsLoading(true);
+    const restoreCase = async () => {
+      try {
+        const [caseData, eventData, reportData] = await Promise.all([
+          requestCaseApi(`/cases/${caseId}`),
+          requestCaseApi(`/cases/${caseId}/events`),
+          requestCaseApi(`/cases/${caseId}/reports`),
+        ]);
+        if (disposed) return;
+        setCaseContext(extractPatientContext(caseData));
+        setIntakeInfo(caseData.intake);
+        setCaseReports(reportData.reports);
+        setReportsLoading(false);
+        setEvents(eventData.events.map(mapCaseEvent));
+        setIdentityVerified(caseData.identity_verified);
+        setCaseStartedAt(caseData.started_at || '');
+        setCaseEndedAt(caseData.ended_at || '');
+        setCaseStatus(caseData.status);
+        setFailureAlert(caseData.failures.map((failure) => failure.message).join(' · '));
+        if (caseData.status === 'in_progress') {
+          setWorkflowStep(1);
+          setSessionRunning(true);
+          setSessionEnded(false);
+        } else if (caseData.status === 'review') {
+          setWorkflowStep(2);
+          setSessionRunning(false);
+          setSessionEnded(true);
+        }
+      } catch (error) {
+        if (!disposed) {
+          setApiError(`Could not load the synthetic case: ${error.message}`);
+          setReportsLoading(false);
+        }
+      }
+    };
+    restoreCase();
+    return () => { disposed = true; };
+  }, []);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatMessages]);
 
-  useEffect(() => () => {
-    if (cameraStreamRef.current) {
-      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
-    }
-    videoSegmentsRef.current.forEach((segment) => URL.revokeObjectURL(segment.url));
+  useEffect(() => {
+    const updateLocalVoices = () => {
+      setLocalVoiceAvailable(Boolean(
+        window.speechSynthesis?.getVoices().some((voice) => voice.localService),
+      ));
+    };
+    updateLocalVoices();
+    window.speechSynthesis?.addEventListener('voiceschanged', updateLocalVoices);
+    return () => {
+      window.speechSynthesis?.removeEventListener('voiceschanged', updateLocalVoices);
+      window.speechSynthesis?.cancel();
+    };
   }, []);
 
   useEffect(() => {
-    videoSegmentsRef.current = videoSegments;
-  }, [videoSegments]);
-
-  useEffect(() => {
-    let active = true;
-    fetch('http://127.0.0.1:8765/health')
-      .then((response) => {
-        if (!response.ok) throw new Error('VEGA health check failed');
+    if (!liveSessionId) return undefined;
+    let disposed = false;
+    fetch(`${liveApiBaseUrl}/api/live-sessions/${liveSessionId}/events?after=0`)
+      .then(async (response) => {
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Could not restore saved evidence (${response.status}).`);
+        }
         return response.json();
       })
-      .then((data) => {
-        if (active) setVegaStatus(data.assistant === 'VEGA' ? 'connected' : 'offline');
+      .then((result) => {
+        if (disposed) return;
+        setEvents((current) => {
+          const existingIds = new Set(current.map((item) => item.id));
+          return [...current, ...result.events.filter((item) => !existingIds.has(item.id))];
+        });
       })
-      .catch(() => {
-        if (active) setVegaStatus('offline');
+      .catch((error) => {
+        if (!disposed) {
+          setChatMessages((current) => [...current, {
+            role: 'assistant',
+            text: `Could not restore the last saved video evidence: ${error.message}`,
+          }]);
+        }
       });
-    return () => { active = false; };
+    return () => { disposed = true; };
   }, []);
 
-  useEffect(() => {
-    const nextPhase = workflowStep <= 1
-      ? 'Preparation'
-      : workflowStep === 2
-        ? 'Approach'
-        : workflowStep === 3
-          ? 'Bone preparation'
-          : workflowStep === 4
-            ? 'Implantation'
-            : 'Closure';
-    activeCapturePhaseRef.current = nextPhase;
-    setActiveCapturePhase(nextPhase);
-  }, [workflowStep]);
+  const savePatientContext = async (context, enteredByRole) => {
+    const result = await requestCaseApi(`/cases/${caseId}/context`, {
+      method: 'PUT',
+      body: JSON.stringify({ context, entered_by_role: enteredByRole }),
+    });
+    setCaseContext(result.context);
+    setIntakeInfo(result.intake);
+    setSignerName(result.context.team.surgeon);
+  };
+
+  const uploadPatientReport = async ({ file, type, title, summary, recordedOn }) => {
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    const mediaType = file.type || ({
+      pdf: 'application/pdf',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+    })[extension];
+    if (!mediaType) throw new Error('Choose a PDF, JPEG, or PNG report.');
+    if (file.size > 20 * 1024 * 1024) throw new Error('Report exceeds the 20 MB prototype limit.');
+    const query = new URLSearchParams({ report_type: type, title, summary });
+    if (recordedOn) query.set('recorded_on', recordedOn);
+    const response = await fetch(`${liveApiBaseUrl}/cases/${caseId}/reports?${query}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': mediaType,
+        'X-Filename': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      result = {};
+    }
+    if (!response.ok) {
+      const detail = result.detail;
+      throw new Error(typeof detail === 'string' ? detail : `Report upload failed (${response.status}).`);
+    }
+    setCaseReports((current) => [result, ...current]);
+  };
 
   const timeString = `${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
   const plannedFollowUpDate = followUpDays
@@ -242,56 +471,224 @@ function App() {
   const filteredEvents = (filter === 'All' ? events : events.filter((event) => event.type === filter.toLowerCase()))
     .slice()
     .sort((a, b) => b.time.localeCompare(a.time));
+  const caseProcedureSteps = procedureSteps.map((step, index) => {
+    const confirmedEvent = events.find((event) => (
+      event.caseEvent && event.status === 'verified' && step.eventTypes.includes(event.apiType)
+    ));
+    const priorPhaseIncomplete = procedureSteps
+      .slice(0, index)
+      .some((prior) => !events.some((event) => (
+        event.caseEvent && event.status === 'verified' && prior.eventTypes.includes(event.apiType)
+      )));
+    return {
+      name: step.name,
+      time: confirmedEvent?.time || '—',
+      state: confirmedEvent ? 'done' : caseStatus === 'in_progress' && !priorPhaseIncomplete ? 'active' : 'next',
+    };
+  });
+  const confirmedBloodLoss = events.find((event) => event.apiType === 'estimated_blood_loss' && event.status === 'verified');
+  const confirmedImplantCount = events.filter((event) => event.type === 'implant' && event.status === 'verified').length;
 
-  const startCase = () => {
+  const startCase = async () => {
     if (!identityVerified) return;
-    setElapsed(0);
-    setSessionRunning(true);
-    setSessionEnded(false);
-    activeCapturePhaseRef.current = 'Preparation';
-    setActiveCapturePhase('Preparation');
-    setWorkflowStep(1);
-    startCameraCapture();
+    setApiError('');
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/start`, {
+        method: 'POST',
+        body: JSON.stringify({ identity_verified: true }),
+      });
+      setCaseStatus(result.status);
+      setCaseStartedAt(result.started_at);
+      setCaseEndedAt('');
+      setElapsed(0);
+      setSessionRunning(true);
+      setSessionEnded(false);
+      setWorkflowStep(1);
+    } catch (error) {
+      setApiError(`Could not start the case: ${error.message}`);
+    }
   };
 
-  const endSession = () => {
-    setSessionRunning(false);
-    setSessionEnded(true);
-    setWorkflowStep(2);
-    stopCameraCapture();
-    window.setTimeout(() => {
-      const phaseNotes = videoSegmentsRef.current.reduce((notes, segment) => {
-        const existing = notes.find((note) => note.phase === segment.phase);
-        if (existing) existing.clips += 1;
-        else notes.push({ phase: segment.phase, clips: 1 });
-        return notes;
-      }, []);
-      if (vegaStatus === 'connected') {
-        fetch('http://127.0.0.1:8765/capture-notes', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+  const endSession = async () => {
+    if (liveCaptureActive) {
+      setChatMessages((current) => [...current, {
+        role: 'assistant',
+        text: 'Stop and save the live camera capture before ending the case session.',
+      }]);
+      return;
+    }
+    setApiError('');
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/end`, { method: 'POST' });
+      setCaseStatus(result.status);
+      setCaseEndedAt(result.ended_at);
+      setSessionRunning(false);
+      setSessionEnded(true);
+      setWorkflowStep(2);
+    } catch (error) {
+      setApiError(`Could not end the case: ${error.message}`);
+    }
+  };
+
+  const simulateEvents = async () => {
+    setApiError('');
+    try {
+      await requestCaseApi(`/cases/${caseId}/simulate`, { method: 'POST' });
+      setSimulationActive(true);
+    } catch (error) {
+      setApiError(`Could not start the scripted feed: ${error.message}`);
+    }
+  };
+
+  const resetDemoCase = async () => {
+    setApiError('');
+    try {
+      await requestCaseApi(`/cases/${caseId}/reset`, { method: 'POST' });
+      setEvents([]);
+      setCaseContext(initialCaseContext);
+      setIntakeInfo(null);
+      setCaseReports([]);
+      setWorkflowStep(0);
+      setIdentityVerified(false);
+      setCaseStatus('preop');
+      setCaseStartedAt('');
+      setCaseEndedAt('');
+      setSessionRunning(false);
+      setSessionEnded(false);
+      setElapsed(0);
+      setSimulationActive(false);
+      setFailureAlert('');
+      setDraftText('');
+      setNoteId('');
+      setNoteReviewed(false);
+    } catch (error) {
+      setApiError(`Could not reset the demo case: ${error.message}`);
+    }
+  };
+
+  const injectFailure = async (event) => {
+    const failureType = event.target.value;
+    event.target.value = '';
+    if (!failureType) return;
+    setApiError('');
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/fail/${failureType}`, { method: 'POST' });
+      setFailureAlert(result.message);
+    } catch (error) {
+      setApiError(`Could not inject the demo failure: ${error.message}`);
+    }
+  };
+
+  const verifyEvent = async (id) => {
+    const target = events.find((event) => event.id === id);
+    if (!target) return false;
+    const detail = reviewEvent?.id === id && reviewEditing ? reviewDetail : target.detail;
+    setLiveReviewError('');
+    if (target.caseEvent) {
+      try {
+        const result = await requestCaseApi(`/events/${encodeURIComponent(id)}/review`, {
+          method: 'PATCH',
           body: JSON.stringify({
-            procedure: patient.procedure,
-            summary: `Recorded ${videoSegmentsRef.current.length} automatic phase clips for the synthetic operating-theatre case.`,
-            phaseNotes,
-            endedAt: new Date().toISOString(),
+            action: reviewEditing ? 'edit' : 'accept',
+            ...(reviewEditing ? { description: detail } : {}),
+            reviewer: patient.surgeon,
           }),
-        }).catch(() => {});
+        });
+        const updatedEvent = mapCaseEvent(result.event);
+        const updatedEvents = [...events.filter((event) => event.id !== id), updatedEvent];
+        setEvents(updatedEvents);
+        if (workflowStep >= 3) setDraftText(buildDraftNote(updatedEvents, patient));
+        setDraftSaved(false);
+        return true;
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
       }
-    }, 500);
-  };
-
-  const verifyEvent = (id) => {
+    }
+    if (target.evidenceUrl && (target.sessionId || liveSessionId)) {
+      try {
+        const response = await fetch(`${liveApiBaseUrl}/api/live-sessions/${target.sessionId || liveSessionId}/events/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'verified', detail }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Review update failed (${response.status}).`);
+        }
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
+      }
+    }
     const updatedEvents = events.map((event) => event.id === id
-      ? { ...event, status: 'verified', detail: reviewEvent?.id === id && reviewEditing ? reviewDetail : event.detail }
+      ? { ...event, status: 'verified', detail }
       : event);
     setEvents(updatedEvents);
-    if (workflowStep >= 3) setDraftText(buildDraftNote(updatedEvents));
+    if (workflowStep >= 3) setDraftText(buildDraftNote(updatedEvents, patient));
     setDraftSaved(false);
+    return true;
   };
 
-  const rejectEvent = (id) => {
+  const rejectEvent = async (id) => {
+    const target = events.find((event) => event.id === id);
+    if (target?.caseEvent) {
+      setLiveReviewError('');
+      try {
+        const result = await requestCaseApi(`/events/${encodeURIComponent(id)}/review`, {
+          method: 'PATCH',
+          body: JSON.stringify({ action: 'reject', reviewer: patient.surgeon }),
+        });
+        const rejectedEvent = mapCaseEvent(result.event);
+        setEvents((current) => current.map((event) => event.id === id ? rejectedEvent : event));
+        return true;
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
+      }
+    }
+    if (target?.evidenceUrl && (target.sessionId || liveSessionId)) {
+      setLiveReviewError('');
+      try {
+        const response = await fetch(`${liveApiBaseUrl}/api/live-sessions/${target.sessionId || liveSessionId}/events/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'rejected' }),
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.detail || `Review update failed (${response.status}).`);
+        }
+      } catch (error) {
+        setLiveReviewError(error.message || 'Could not save this review decision.');
+        return false;
+      }
+    }
     setEvents((current) => current.map((event) => event.id === id ? { ...event, status: 'rejected' } : event));
+    return true;
+  };
+
+  const receiveLiveEvidence = (event) => {
+    setEvents((current) => current.some((item) => item.id === event.id) ? current : [event, ...current]);
+    const timeLabel = event.mediaTimeSeconds == null
+      ? new Date(event.time).toLocaleTimeString()
+      : formatVideoOffset(event.mediaTimeSeconds);
+    const isTranscript = event.source?.includes('room audio');
+    setChatMessages((current) => current.some((item) => item.evidenceId === event.id)
+      ? current
+      : [...current, {
+        role: 'assistant',
+        evidenceId: event.id,
+        text: isTranscript
+          ? `Speech transcript at ${timeLabel} · ${event.stage || 'Unassigned stage'}: ${event.detail}`
+          : `Frame at ${timeLabel} flagged for clinician review: ${event.detail}`,
+      }]);
+  };
+
+  const rememberLiveSession = (id) => {
+    if (!id) return;
+    window.localStorage.setItem('neurova:last-live-session', id);
+    setLiveSessionId(id);
   };
 
   const openReview = (event, editing = false) => {
@@ -300,22 +697,55 @@ function App() {
     setReviewEditing(editing);
   };
 
-  const approveHighConfidence = () => {
-    setEvents((current) => current.map((event) => event.status === 'pending' && event.confidence >= 90
-      ? { ...event, status: 'verified' }
-      : event));
-  };
-
-  const generateNote = () => {
+  const generateNote = async () => {
     if (events.some((event) => event.status === 'pending')) return;
-    setDraftText(buildDraftNote(events));
-    setDraftSaved(false);
-    setWorkflowStep(3);
+    setApiError('');
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/note`, { method: 'POST' });
+      setDraftText(result.content);
+      setNoteId(result.id);
+      setDraftSaved(false);
+      setWorkflowStep(3);
+    } catch (error) {
+      setApiError(`Could not generate the validated note: ${error.message}`);
+    }
   };
 
-  const completeNoteReview = () => {
-    setNoteReviewed(true);
-    setWorkflowStep(4);
+  const saveDraft = async () => {
+    setApiError('');
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/note`, {
+        method: 'POST',
+        body: JSON.stringify({ content: draftText }),
+      });
+      setNoteId(result.id);
+      setDraftText(result.content);
+      setDraftSaved(true);
+      setNoteReviewed(false);
+      setSignatureConfirmed(false);
+    } catch (error) {
+      setApiError(`Could not save the note: ${error.message}`);
+    }
+  };
+
+  const completeNoteReview = async () => {
+    setApiError('');
+    try {
+      const savedNote = await requestCaseApi(`/cases/${caseId}/note`, {
+        method: 'POST',
+        body: JSON.stringify({ content: draftText }),
+      });
+      setNoteId(savedNote.id);
+      setDraftText(savedNote.content);
+      setDraftSaved(true);
+      await requestCaseApi(`/cases/${caseId}/note/sign?reviewer=${encodeURIComponent(patient.surgeon)}`, {
+        method: 'POST',
+      });
+      setNoteReviewed(true);
+      setWorkflowStep(4);
+    } catch (error) {
+      setApiError(`Could not sign the note: ${error.message}`);
+    }
   };
 
   const exportDraft = () => {
@@ -325,12 +755,14 @@ function App() {
 
   const exportCaseBundle = () => {
     const bundle = {
-      caseId: 'ORB-DEMO-003',
+      caseId: patient.caseId,
       syntheticDemoData: true,
       generatedAt: new Date().toISOString(),
       patient: { name: patient.name, id: patient.id, age: patient.age },
       procedure: patient.procedure,
       procedureDate,
+      patientContext: caseContext,
+      attachedReports: caseReports.map(({ file_url, ...report }) => report),
       operativeNoteDraft: draftText,
       events: events.map(({ id, time, title, detail, source, status, confidence }) => ({
         id, time, title, detail, source, status, confidence,
@@ -370,12 +802,18 @@ function App() {
       ? escapeHtml(postoperativeInstructions).replace(/\r?\n/g, '<br>')
       : 'No post-operative instructions entered by the clinician.';
     const duration = `${String(Math.floor(elapsed / 3600)).padStart(2, '0')}:${String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
+    const allergySummary = caseContext.allergies.length
+      ? caseContext.allergies.map((allergy) => `${allergy.substance} · ${allergy.reaction}`).join('; ')
+      : 'No allergy entry recorded in the available synthetic context.';
+    const reportRows = caseReports.length
+      ? caseReports.map((report) => `<tr><td>${escapeHtml(formatReportType(report.type))}</td><td>${escapeHtml(report.title)}</td><td>${escapeHtml(report.recorded_on || 'Date not recorded')}</td><td>${escapeHtml(report.summary || 'No typed summary')}</td></tr>`).join('')
+      : '<tr><td colspan="4">No reports attached.</td></tr>';
     const documentHtml = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Surgical case summary · ORB-DEMO-003</title>
+  <title>Surgical case summary · ${escapeHtml(patient.caseId)}</title>
   <style>
     :root{font-family:Arial,sans-serif;color:#203638;background:#edf2f2;font-size:12px}
     *{box-sizing:border-box}body{margin:0;padding:28px}.sheet{max-width:900px;margin:0 auto;background:#fff;border:1px solid #d5e0df;padding:34px}
@@ -396,24 +834,26 @@ function App() {
 <body>
   <main class="sheet">
     <div class="demo">SYNTHETIC DEMONSTRATION · NOT A VALID PRESCRIPTION OR CLINICAL RECORD</div>
-    <header><div class="brand">Neurova AI<small>OPERATING THEATRE CASE DOCUMENTATION</small></div><div class="case-chip">CASE ORB-DEMO-003</div></header>
+    <header><div class="brand">Neurova AI<small>OPERATING THEATRE CASE DOCUMENTATION</small></div><div class="case-chip">CASE ${escapeHtml(patient.caseId)}</div></header>
     <h1>Surgical Case Summary &amp; Clinician-Entered Orders</h1>
     <p class="subtle">Prepared ${escapeHtml(new Date().toLocaleString())} · Local demo export only · Not transmitted to HIMS / EHR</p>
     <h2>Patient &amp; procedure</h2>
     <section class="grid">
       <div class="field"><span>Patient</span><strong>${escapeHtml(patient.name)} · ${patient.age} ${patient.sex}</strong></div>
       <div class="field"><span>Patient identifier</span><strong>${escapeHtml(patient.id)}</strong></div>
-      <div class="field"><span>Procedure date / location</span><strong>${escapeHtml(formatDate(procedureDate))} · OT-3</strong></div>
-      <div class="field"><span>Clinical indication</span><strong>Severe tricompartmental osteoarthritis · synthetic imaging summary</strong></div>
+      <div class="field"><span>Procedure date / location</span><strong>${escapeHtml(formatDate(procedureDate))} · ${escapeHtml(patient.location)}</strong></div>
+      <div class="field"><span>Clinical indication</span><strong>Not documented in the available patient context</strong></div>
       <div class="field"><span>Procedure</span><strong>${escapeHtml(patient.procedure)}</strong></div>
       <div class="field"><span>Lead surgeon</span><strong>${escapeHtml(patient.surgeon)}</strong></div>
       <div class="field"><span>Anaesthesia</span><strong>${escapeHtml(patient.anesthetist)}</strong></div>
     </section>
-    <div class="notice" style="margin-top:10px"><strong>Recorded allergy:</strong> Latex · confirm patient identity, allergy status, and all imported details in the approved clinical system.</div>
+    <div class="notice" style="margin-top:10px"><strong>Allergy entries:</strong> ${escapeHtml(allergySummary)} · Confirm against the source record.</div>
+    <h2>Attached reports</h2>
+    <table><thead><tr><th>Type</th><th>Title</th><th>Date</th><th>Typed summary</th></tr></thead><tbody>${reportRows}</tbody></table>
     <h2>Operative summary</h2>
     <section class="grid">
       <div class="field"><span>Case duration</span><strong>${duration}</strong></div>
-      <div class="field"><span>Estimated blood loss</span><strong>180 mL · synthetic demo data</strong></div>
+      <div class="field"><span>Estimated blood loss</span><strong>${escapeHtml(confirmedBloodLoss?.detail || 'Not documented')}</strong></div>
       <div class="field"><span>Documentation status</span><strong>${events.filter((event) => event.status === 'pending').length ? 'Review required' : 'Reconciled in demo'}</strong></div>
     </section>
     <h2>Reconciled event record</h2>
@@ -526,153 +966,58 @@ function App() {
     setSelectedFollowUpId(record.id);
   };
 
-  const handleMediaUpload = (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (mediaUrl) URL.revokeObjectURL(mediaUrl);
-    setMediaUrl(URL.createObjectURL(file));
-    setMediaName(file.name);
-    setMediaMode('recording');
-  };
-
-  const addCaptureSegment = (blob) => {
-    if (!blob.size) return;
-    segmentIndexRef.current += 1;
-    const index = segmentIndexRef.current;
-    const startSeconds = (index - 1) * segmentDuration;
-    const segment = {
-      id: `${Date.now()}-${index}`,
-      index,
-      name: `Clip ${index}`,
-      phase: activeCapturePhaseRef.current,
-      startSeconds,
-      durationSeconds: segmentDuration,
-      url: URL.createObjectURL(blob),
-      mimeType: blob.type,
-    };
-    setVideoSegments((current) => {
-      const next = [segment, ...current];
-      videoSegmentsRef.current = next;
-      return next;
-    });
-  };
-
-  const startCameraCapture = async () => {
-    setCameraError('');
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setCameraError('Camera capture is not supported by this browser.');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-        audio: true,
-      });
-      cameraStreamRef.current = stream;
-      setCameraLive(true);
-
-      const supportedType = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm',
-      ].find((type) => MediaRecorder.isTypeSupported(type));
-      const recorder = new MediaRecorder(stream, supportedType ? { mimeType: supportedType } : undefined);
-      mediaRecorderRef.current = recorder;
-      segmentCountRef.current = 0;
-      segmentIndexRef.current = 0;
-      segmentStartedAtRef.current = Date.now();
-      setVideoSegments([]);
-      setMediaMode('capture');
-
-      recorder.ondataavailable = (recordingEvent) => addCaptureSegment(recordingEvent.data);
-      recorder.onerror = () => setCameraError('Recording stopped unexpectedly.');
-      recorder.start(segmentDuration * 1000);
-    } catch (error) {
-      setCameraError(error?.name === 'NotAllowedError'
-        ? 'Camera or microphone permission was not granted.'
-        : 'Unable to start the camera.');
-    }
-  };
-
-  const stopCameraCapture = () => {
-    const recorder = mediaRecorderRef.current;
-    if (recorder?.state !== 'inactive') recorder?.stop();
-    if (cameraStreamRef.current) {
-      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
-      cameraStreamRef.current = null;
-    }
-    mediaRecorderRef.current = null;
-    setCameraLive(false);
-  };
-
-  const updateSegmentPhase = (id, phase) => {
-    setVideoSegments((current) => current.map((segment) => (
-      segment.id === id ? { ...segment, phase } : segment
-    )));
-  };
-
-  const sendMessage = (event, overrideText) => {
+  const sendMessage = async (event, overrideText, speakResponse = false) => {
     event?.preventDefault();
     const text = (overrideText ?? chatInput).trim();
     if (!text) return;
     setChatMessages((current) => [...current, { role: 'user', text }]);
     setChatInput('');
-
-    const localFallback = () => {
-      const normalized = text.toLowerCase();
-      let response = 'I could not find a matching verified event. Please rephrase the question or review the surgical timeline.';
-
-      if (normalized.includes('blood loss') || normalized.includes('bleeding') || normalized.includes('haemorrhage') || normalized.includes('hemorrhage')) {
-        response = 'Estimated blood loss is 180 mL in this synthetic case record. Confirm the value with the anaesthesia and surgical teams.';
-      } else if (normalized.includes('allerg') || normalized.includes('allergy')) {
-        response = 'A latex allergy is documented, with contact urticaria reported. Avoid latex products and verify the imported patient record before use.';
-      } else if (normalized.includes('next step') || normalized.includes('next stage') || normalized.includes('what now')) {
-        response = 'The case is in the implantation phase. Confirm the femoral component and planned insert with the surgeon before proceeding.';
-      } else if (normalized.includes('patient') || normalized.includes('procedure')) {
-        response = 'This synthetic demo case is for a 58-year-old patient undergoing right total knee replacement in OT-3 with Dr. Arjun Mehta.';
-      }
-
+    try {
+      const result = await requestCaseApi(`/cases/${caseId}/qa`, {
+        method: 'POST',
+        body: JSON.stringify({ question: text }),
+      });
+      const response = [
+        result.answer,
+        `Source: ${result.source}`,
+        `Status: ${result.status}`,
+        `Last updated: ${result.last_updated}`,
+      ].join('\n');
       setChatMessages((current) => [...current, {
         role: 'assistant',
         text: response,
       }]);
-    };
+      if (speakResponse) speakLocalReply(result.answer);
+    } catch (error) {
+      setChatMessages((current) => [...current, {
+        role: 'assistant',
+        text: `Could not answer from the case record: ${error.message}`,
+      }]);
+    }
+  };
 
-    const context = {
-      patient,
-      procedureDate,
-      workflowStep,
-      sessionRunning,
-      sessionEnded,
-      elapsedSeconds: elapsed,
-      events,
-      followUpVisits,
-    };
+  const speakLocalReply = (text) => {
+    const localVoice = window.speechSynthesis?.getVoices().find((voice) => voice.localService);
+    if (!localVoice || !window.SpeechSynthesisUtterance) {
+      setChatMessages((current) => [...current, {
+        role: 'assistant',
+        text: 'No device-provided offline voice is available; VEGA replied in text only.',
+      }]);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new window.SpeechSynthesisUtterance(text);
+    utterance.voice = localVoice;
+    utterance.onerror = () => setChatMessages((current) => [...current, {
+      role: 'assistant',
+      text: 'The device could not play VEGA’s spoken reply. The text response is still available above.',
+    }]);
+    window.speechSynthesis.speak(utterance);
+  };
 
-    window.setTimeout(async () => {
-      if (vegaStatus !== 'connected') {
-        localFallback();
-        return;
-      }
-
-      try {
-        const response = await fetch('http://127.0.0.1:8765/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, context }),
-        });
-        if (!response.ok) throw new Error('VEGA request failed');
-        const data = await response.json();
-        setChatMessages((current) => [...current, {
-          role: 'assistant',
-          text: data.response || 'VEGA returned an empty response.',
-        }]);
-      } catch {
-        setVegaStatus('offline');
-        localFallback();
-      }
-    }, 150);
+  const handleVoiceTranscript = (transcript) => {
+    const addressedQuestion = transcript.match(/^\s*(?:hey\s+)?vega[\s,:-]+(.+)/i)?.[1]?.trim();
+    if (addressedQuestion) sendMessage(null, addressedQuestion, voiceRepliesEnabled);
   };
 
   const navItems = [
@@ -698,7 +1043,9 @@ function App() {
             <button
               key={label}
               className={(workspace ? activeWorkspace === workspace : activeWorkspace === 'case' && workflowStep === step) ? 'nav-item active' : 'nav-item'}
-              disabled={!workspace && (step > workflowStep || (caseClosedAt && step !== workflowStep))}
+              disabled={workspace
+                ? liveCaptureActive
+                : step > workflowStep || (caseClosedAt && step !== workflowStep) || (liveCaptureActive && step !== workflowStep)}
               onClick={() => {
                 setSidebarOpen(false);
                 if (workspace) {
@@ -718,8 +1065,8 @@ function App() {
           <button className="nav-item"><CircleHelp size={18} /><span>Help &amp; support</span></button>
           <button className="nav-item"><Settings size={18} /><span>Settings</span></button>
           <div className="clinician">
-            <div className="avatar">AM</div>
-            <div><strong>Dr. Arjun Mehta</strong><span>Lead Surgeon</span></div>
+            <div className="avatar">{getInitials(patient.surgeon)}</div>
+            <div><strong>{patient.surgeon}</strong><span>Lead Surgeon</span></div>
             <MoreHorizontal size={17} />
           </div>
         </div>
@@ -729,11 +1076,13 @@ function App() {
         <header className="topbar">
           <div className="topbar-left">
             <button className="icon-button mobile-menu" onClick={() => setSidebarOpen(true)} aria-label="Open menu"><Menu size={20} /></button>
-            <div className="breadcrumb"><span>{activeWorkspace === 'followup' ? 'Follow-up' : ['Pre-op context', 'Live case', 'Review queue', 'Operative note', 'Case summary', 'Closeout & handover'][workflowStep]}</span><ChevronRight size={15} /><strong>OT-3</strong></div>
+            <div className="breadcrumb"><span>{activeWorkspace === 'followup' ? 'Follow-up' : ['Pre-op context', 'Live case', 'Review queue', 'Operative note', 'Case summary', 'Closeout & handover'][workflowStep]}</span><ChevronRight size={15} /><strong>{patient.location}</strong></div>
           </div>
           <div className="topbar-actions">
+            <span className="environment-badge"><i /> Prototype · demo patient</span>
             <div className={`session-clock ${sessionEnded ? 'ended' : ''}`}><span className="pulse" /><span>{workflowStep === 0 ? 'CASE NOT STARTED' : sessionEnded ? 'CASE ENDED' : 'CASE IN PROGRESS'}</span>{workflowStep > 0 && <strong>{timeString}</strong>}</div>
             <button className="icon-button" aria-label="Notifications" onClick={() => setNotifyOpen((value) => !value)}><Bell size={19} /><span className="notification-dot" /></button>
+            <button className="secondary-action reset-demo-button" onClick={resetDemoCase} disabled={liveCaptureActive}>Reset demo</button>
             {notifyOpen && (
               <div className="notifications">
                 <strong>Notifications</strong>
@@ -748,26 +1097,28 @@ function App() {
           <section className="patient-card">
             <button className="back-button" aria-label="Back"><ArrowLeft size={18} /></button>
             <div className="patient-main">
-              <div className="patient-avatar">DP</div>
+              <div className="patient-avatar">{getInitials(patient.name)}</div>
               <div className="patient-name">
                 <div><h1>{patient.name}</h1><span className={`status-tag ${sessionEnded ? 'ended' : ''}`}>{workflowStep === 0 ? 'Pre-op review' : sessionEnded ? 'Case ended' : 'Case active'}</span></div>
-                <p>{patient.age} M <span>•</span> {patient.id}</p>
+                <p>{patient.age} · {patient.sex} <span>•</span> {patient.id}</p>
               </div>
             </div>
             <div className="procedure-info">
               <span>Current procedure</span>
               <strong>{patient.procedure}</strong>
-              <p><span>OT-3</span><span>{patient.surgeon}</span></p>
+              <p><span>{patient.location}</span><span>{patient.surgeon}</span></p>
             </div>
             <button className="icon-button patient-more" aria-label="More patient actions"><MoreHorizontal size={20} /></button>
           </section>
+          {apiError && <p className="capture-error case-api-alert" role="alert">{apiError}</p>}
+          {failureAlert && <p className="failure-banner" role="status"><AlertTriangle size={15} />{failureAlert}</p>}
 
           {activeWorkspace === 'case' && <nav className="workflow-stepper" aria-label="Case workflow">
             {['Pre-op context', 'Live case', 'Review queue', 'Operative note', 'Case summary', 'Closeout & handover'].map((step, index) => (
               <button
                 key={step}
                 className={`${workflowStep === index ? 'current' : ''} ${workflowStep > index ? 'complete' : ''}`}
-                disabled={index > workflowStep || (caseClosedAt && index !== workflowStep)}
+                disabled={index > workflowStep || (caseClosedAt && index !== workflowStep) || (liveCaptureActive && index !== workflowStep)}
                 onClick={() => {
                   if (!caseClosedAt) setWorkflowStep(index);
                 }}
@@ -782,6 +1133,13 @@ function App() {
               identityVerified={identityVerified}
               onVerify={() => setIdentityVerified(true)}
               onStart={startCase}
+              patient={patient}
+              patientContext={caseContext}
+              intakeInfo={intakeInfo}
+              reports={caseReports}
+              reportsLoading={reportsLoading}
+              onSaveContext={savePatientContext}
+              onUploadReport={uploadPatientReport}
             />
           )}
 
@@ -800,6 +1158,23 @@ function App() {
                 <div className="timeline-card card">
                   <div className="card-header">
                     <div><span className="eyebrow">Surgical timeline</span><h2>Recorded events</h2></div>
+                    <div className="timeline-toolbar">
+                      <span className={`connection-indicator ${connectionStatus}`}><i /> WebSocket {connectionStatus}</span>
+                      <select className="failure-select" defaultValue="" onChange={injectFailure} aria-label="Inject demo failure">
+                        <option value="">Debug: failure state</option>
+                        <option value="video_lost">Video lost</option>
+                        <option value="mic_noisy">Microphone noisy</option>
+                        <option value="hims_stale">HIMS stale</option>
+                        <option value="ai_offline">AI offline</option>
+                        <option value="wrong_patient">Wrong patient</option>
+                        <option value="laterality_conflict">Laterality conflict</option>
+                        <option value="duplicate">Duplicate</option>
+                        <option value="late_event">Late event</option>
+                      </select>
+                      <button className="primary-action" onClick={simulateEvents} disabled={simulationActive || caseStatus !== 'in_progress'}>
+                        {simulationActive ? 'Simulation running…' : 'Simulate 90-second feed'}
+                      </button>
+                    </div>
                     <div className="filter-wrap">
                       <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter events">
                         <option>All</option>
@@ -818,7 +1193,7 @@ function App() {
                         <div className={`event-node ${item.type}`}><span /></div>
                         <div className="event-content">
                           <div className="event-heading">
-                            <div><strong>{item.title}</strong>{item.status === 'pending' && <span className="review-tag">Review</span>}</div>
+                            <div><strong>{item.title}</strong>{item.status === 'pending' && <span className="review-tag">Review</span>}{item.status === 'observed' && <span className="review-tag">AI observed</span>}</div>
                             {item.status === 'verified' ? (
                               <button className="source-button" onClick={() => openReview(item)}><Eye size={13} /> View source</button>
                             ) : (
@@ -826,7 +1201,7 @@ function App() {
                             )}
                           </div>
                           <p>{item.detail}</p>
-                          <span className="source">{item.source}</span>
+                          <span className="source">{item.source}{item.stage ? ` · ${item.stage}` : ''}</span>
                         </div>
                       </div>
                     ))}
@@ -836,10 +1211,10 @@ function App() {
 
               {activeTab === 'Procedure' && (
                 <div className="card procedure-card">
-                  <div className="card-header"><div><span className="eyebrow">Surgical plan</span><h2>Procedure progress</h2></div><strong className="progress-count">3 of 5</strong></div>
-                  <div className="progress-track"><span /></div>
+                  <div className="card-header"><div><span className="eyebrow">Surgical plan</span><h2>Procedure progress</h2></div><strong className="progress-count">{caseProcedureSteps.filter((step) => step.state === 'done').length} of 5 confirmed</strong></div>
+                  <div className="progress-track"><span style={{ width: `${caseProcedureSteps.filter((step) => step.state === 'done').length * 20}%` }} /></div>
                   <div className="steps">
-                    {procedureSteps.map((step, index) => (
+                    {caseProcedureSteps.map((step, index) => (
                       <div className={`step ${step.state}`} key={step.name}>
                         <div className="step-marker">{step.state === 'done' ? <Check size={15} /> : index + 1}</div>
                         <div><strong>{step.name}</strong><span>{step.time}</span></div>
@@ -853,89 +1228,49 @@ function App() {
                 <div className="card details-card">
                   <div className="card-header"><div><span className="eyebrow">Patient context</span><h2>Procedure details</h2></div></div>
                   <dl>
-                    <div><dt>Known allergies</dt><dd>Latex allergy · contact urticaria</dd></div>
-                    <div><dt>Pre-operative diagnosis</dt><dd>Primary osteoarthritis of the right knee</dd></div>
+                    <div><dt>Known allergies</dt><dd>{caseContext.allergies.length ? caseContext.allergies.map(({ substance, reaction }) => reaction ? `${substance} · ${reaction}` : substance).join('; ') : 'No allergy entry recorded in the available synthetic context.'}</dd></div>
+                    <div><dt>Pre-operative diagnosis</dt><dd>Not documented in the available patient context</dd></div>
                     <div><dt>Lead surgeon</dt><dd>{patient.surgeon}</dd></div>
                     <div><dt>Anesthetist</dt><dd>{patient.anesthetist}</dd></div>
                   </dl>
                 </div>
               )}
 
-              {activeTab === 'Media' && (
-                <div className="card media-card">
-                  <div className="card-header">
-                    <div><span className="eyebrow">Surgical capture</span><h2>{mediaMode === 'synthetic' ? 'Synthetic evidence demo' : mediaMode === 'capture' ? 'Live video capture' : 'Uploaded recording'}</h2></div>
-                    <div className="media-actions">
-                      {mediaUrl && <button className="upload-button" onClick={() => setMediaMode('synthetic')}>Synthetic demo</button>}
-                      {!cameraLive ? (
-                        <button className="upload-button" onClick={startCameraCapture}><Video size={14} /> Start live capture</button>
-                      ) : (
-                        <button className="upload-button stop-capture" onClick={stopCameraCapture}><X size={14} /> Stop capture</button>
-                      )}
-                      <label className="upload-button">
-                        <Upload size={14} /> Upload recording
-                        <input type="file" accept="video/*" onChange={handleMediaUpload} />
-                      </label>
+              {(
+                <div style={{ display: activeTab === 'Media' ? 'block' : 'none' }}>
+                  <div className="card media-card webcam-card">
+                    <div className="card-header">
+                      <div><span className="eyebrow">Live operation stream</span><h2>{liveCaptureActive ? 'Live video + audio analysis active' : 'Camera and microphone capture'}</h2></div>
+                    </div>
+                    <div className="media-body">
+                      <LiveCapture
+                        onEvidence={receiveLiveEvidence}
+                        onTranscript={handleVoiceTranscript}
+                        onSessionChange={rememberLiveSession}
+                        onActiveChange={setLiveCaptureActive}
+                        disabled={liveCaptureActive}
+                      />
                     </div>
                   </div>
-                  <div className="media-body">
-                    {cameraError && <div className="capture-error"><AlertTriangle size={14} /> {cameraError}</div>}
-                    {mediaMode === 'capture' && cameraLive ? (
-                      <div className="camera-capture">
-                        <video
-                          ref={(node) => {
-                            cameraVideoRef.current = node;
-                            if (node && cameraStreamRef.current) node.srcObject = cameraStreamRef.current;
-                          }}
-                          autoPlay
-                          muted
-                          playsInline
-                          className="media-player camera-preview"
-                        />
-                        <div className="capture-status"><span /> Recording · {segmentDuration}-second clips</div>
-                      </div>
-                    ) : mediaUrl && mediaMode === 'recording' ? (
-                      <video controls src={mediaUrl} className="media-player" />
-                    ) : (
-                      <SyntheticEvidenceReplay event={events.find((item) => item.status === 'pending') ?? events[0]} />
-                    )}
-                    {mediaName && mediaMode === 'recording' && <div className="media-file-name"><Video size={13} /> {mediaName}</div>}
-                    {videoSegments.length > 0 && (
-                      <div className="capture-segments">
-                        <div className="capture-segments-header">
-                          <strong>Captured phases</strong>
-                          <span>{videoSegments.length} clips</span>
-                        </div>
-                        {videoSegments.map((segment) => (
-                          <div className="capture-segment" key={segment.id}>
-                            <video controls src={segment.url} />
-                            <div className="capture-segment-details">
-                              <strong>{segment.name}</strong>
-                              <span>{formatTime(segment.startSeconds)} - {formatTime(segment.startSeconds + segment.durationSeconds)}</span>
-                              <label>
-                                Phase
-                                <select value={segment.phase} onChange={(event) => updateSegmentPhase(segment.id, event.target.value)}>
-                                  <option>Unassigned</option>
-                                  <option>Preparation</option>
-                                  <option>Approach</option>
-                                  <option>Bone preparation</option>
-                                  <option>Implantation</option>
-                                  <option>Closure</option>
-                                  <option>Recovery</option>
-                                </select>
-                              </label>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                  <div className="card media-card">
+                    <div className="card-header">
+                      <div><span className="eyebrow">Recorded video demo</span><h2>Replay a video with local AI review</h2></div>
+                    </div>
+                    <div className="media-body video-analysis-body">
+                      <LiveVideoDemo
+                        onEvidence={receiveLiveEvidence}
+                        onSessionChange={rememberLiveSession}
+                        onActiveChange={setLiveCaptureActive}
+                        disabled={liveCaptureActive}
+                      />
+                    </div>
                   </div>
                 </div>
               )}
 
               <div className="quick-stats">
-                <div className="stat-card"><div className="stat-icon teal"><Activity size={18} /></div><div><span>Estimated blood loss</span><strong>180 mL</strong></div><span className="stable-dot" /></div>
-                <div className="stat-card"><div className="stat-icon blue"><PackageCheck size={18} /></div><div><span>Implant tracker</span><strong>2 / 3</strong></div></div>
+                <div className="stat-card"><div className="stat-icon teal"><Activity size={18} /></div><div><span>Estimated blood loss</span><strong>{confirmedBloodLoss?.detail || 'Not documented'}</strong></div></div>
+                <div className="stat-card"><div className="stat-icon blue"><PackageCheck size={18} /></div><div><span>Confirmed implant events</span><strong>{confirmedImplantCount}</strong></div></div>
                 <div className="stat-card"><div className="stat-icon amber"><AlertTriangle size={18} /></div><div><span>Pending review</span><strong>{events.filter((event) => event.status === 'pending').length}</strong></div></div>
               </div>
             </div>
@@ -944,9 +1279,18 @@ function App() {
               <div className="assistant-card">
                 <div className="assistant-header">
                   <div className="ai-avatar"><Activity size={17} /></div>
-                <div><h2>VEGA Assistant</h2><span><i className={vegaStatus === 'offline' ? 'offline' : ''} /> {vegaStatus === 'connected' ? 'VEGA connected' : vegaStatus === 'checking' ? 'Checking VEGA' : 'Offline · demo fallback'}</span></div>
+                  <div><h2>VEGA assistant</h2><span><i /> {liveCaptureActive ? 'Local video + audio · say “Vega, …”' : liveSessionId ? 'Saved live-session context' : 'Demo context'}</span></div>
                   <button className="icon-button small" aria-label="Collapse assistant"><PanelLeftClose size={16} /></button>
                 </div>
+                <label className="voice-replies-toggle" title="Only browser/device voices marked as local are used.">
+                  <input
+                    type="checkbox"
+                    checked={voiceRepliesEnabled}
+                    disabled={!localVoiceAvailable}
+                    onChange={(event) => setVoiceRepliesEnabled(event.target.checked)}
+                  />
+                  <span>{localVoiceAvailable ? 'Speak VEGA replies with device voice' : 'No offline device voice detected'}</span>
+                </label>
                 <div className="suggestions">
                   {['Allergies', 'Blood loss', 'Next step'].map((item) => (
                     <button
@@ -968,7 +1312,7 @@ function App() {
                   <div ref={chatEndRef} />
                 </div>
                 <form className="chat-form" onSubmit={sendMessage}>
-                  <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Ask about this patient..." aria-label="Message SurgiSync AI" />
+                  <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} placeholder="Ask VEGA about this case..." aria-label="Message VEGA" />
                   <button type="button" className="mic-button" aria-label="Start voice input"><Mic size={17} /></button>
                   <button type="submit" className="send-button" aria-label="Send message"><ChevronRight size={18} /></button>
                 </form>
@@ -985,7 +1329,7 @@ function App() {
                     <button className={sessionRunning ? 'pause-button' : 'resume-button'} onClick={() => setSessionRunning((value) => !value)}>
                       {sessionRunning ? <><X size={16} /> Pause capture</> : <><Play size={16} /> Resume capture</>}
                     </button>
-                    <button className="end-button" onClick={endSession}>End session</button>
+                    <button className="end-button" onClick={endSession} disabled={liveCaptureActive || simulationActive} title={liveCaptureActive ? 'Stop live capture before ending the case' : simulationActive ? 'Wait for the scripted feed to finish' : undefined}>End session</button>
                   </>
                 )}
               </div>
@@ -995,18 +1339,19 @@ function App() {
           {activeWorkspace === 'case' && workflowStep === 2 && (
             <ReviewQueue
               events={events}
-              notePreview={buildDraftNote(events)}
+              patient={patient}
+              notePreview={buildDraftNote(events, patient)}
               onAccept={verifyEvent}
               onReject={rejectEvent}
               onEdit={(event) => openReview(event, true)}
               onEvidence={(event) => openReview(event)}
-              onApproveHigh={approveHighConfidence}
               onGenerate={generateNote}
             />
           )}
 
           {activeWorkspace === 'case' && workflowStep === 3 && (
             <OperativeNote
+              patient={patient}
               note={draftText}
               onChange={(value) => {
                 setDraftText(value);
@@ -1014,7 +1359,7 @@ function App() {
                 setNoteReviewed(false);
                 setSignatureConfirmed(false);
               }}
-              onSave={() => setDraftSaved(true)}
+              onSave={saveDraft}
               saved={draftSaved}
               onExport={exportDraft}
               onSign={completeNoteReview}
@@ -1025,6 +1370,7 @@ function App() {
 
           {activeWorkspace === 'case' && workflowStep === 4 && (
             <CaseSummary
+              patient={patient}
               events={events}
               elapsed={elapsed}
               signed={noteReviewed}
@@ -1035,6 +1381,8 @@ function App() {
 
           {activeWorkspace === 'case' && workflowStep === 5 && (
             <CaseCloseout
+              patient={patient}
+              patientContext={caseContext}
               events={events}
               noteReviewed={noteReviewed}
               signerName={signerName}
@@ -1071,6 +1419,7 @@ function App() {
           )}
           {activeWorkspace === 'followup' && (
             <FollowUpTracker
+              patient={patient}
               visits={followUpVisits}
               selectedVisitId={selectedFollowUpId}
               onSelectVisit={setSelectedFollowUpId}
@@ -1091,7 +1440,29 @@ function App() {
             </div>
             <div className="review-modal-body">
               <div className="evidence-preview">
-                <SyntheticEvidenceReplay key={reviewEvent.id} event={reviewEvent} />
+                {reviewEvent.evidenceUrl ? (
+                  <img
+                    className="captured-evidence-frame"
+                    src={`${liveApiBaseUrl}${reviewEvent.evidenceUrl}`}
+                    alt={`Captured frame for ${reviewEvent.title}`}
+                  />
+                ) : reviewEvent.caseEvent ? (
+                  <div className="transcript-evidence">
+                    <ClipboardList size={22} />
+                    <strong>Source record · {reviewEvent.source}</strong>
+                    <p>{reviewEvent.detail}</p>
+                    <span>{reviewEvent.evidenceRef || 'No media attachment is available for this synthetic event.'}</span>
+                  </div>
+                ) : reviewEvent.source?.includes('room audio') ? (
+                  <div className="transcript-evidence">
+                    <Mic size={22} />
+                    <strong>Local speech transcript</strong>
+                    <p>{reviewEvent.detail}</p>
+                    <span>Transcript only · verify the wording against the source before use.</span>
+                  </div>
+                ) : (
+                  <SyntheticEvidenceReplay key={reviewEvent.id} event={reviewEvent} />
+                )}
               </div>
               <div className="review-details">
                 <dl>
@@ -1102,17 +1473,21 @@ function App() {
                     ) : reviewEvent.detail}</dd>
                   </div>
                   <div><dt>Timestamp</dt><dd>{reviewEvent.time}</dd></div>
+                  {reviewEvent.stage && <div><dt>Procedure stage</dt><dd>{reviewEvent.stage}</dd></div>}
                   <div><dt>Source</dt><dd>{reviewEvent.source}</dd></div>
-                  <div><dt>Status</dt><dd><span className={reviewEvent.status === 'verified' ? 'status-verified' : 'status-review'}>{reviewEvent.status === 'verified' ? 'Verified' : 'Awaiting review'}</span></dd></div>
+                  <div><dt>Status</dt><dd><span className={reviewEvent.status === 'verified' ? 'status-verified' : 'status-review'}>{reviewEvent.status === 'verified' ? 'Confirmed' : reviewEvent.status === 'rejected' ? 'Rejected' : reviewEvent.status === 'observed' ? 'AI observed · unconfirmed' : 'Review required'}</span></dd></div>
                 </dl>
+                {liveReviewError && <p className="capture-error" role="alert">{liveReviewError}</p>}
               </div>
             </div>
-            {reviewEvent.status !== 'verified' && (
+            {(reviewEvent.status === 'pending' || reviewEvent.status === 'observed') && (
               <div className="review-actions">
                 <button className="reject-button" onClick={() => setReviewEvent(null)}>Keep pending</button>
-                <button className="approve-button" onClick={() => {
-                  verifyEvent(reviewEvent.id);
-                  setReviewEvent(null);
+                <button className="reject-button" onClick={async () => {
+                  if (await rejectEvent(reviewEvent.id)) setReviewEvent(null);
+                }}>Reject</button>
+                <button className="approve-button" onClick={async () => {
+                  if (await verifyEvent(reviewEvent.id)) setReviewEvent(null);
                 }}><Check size={15} /> {reviewEditing ? 'Save edit & accept' : 'Approve & verify'}</button>
               </div>
             )}
